@@ -1,0 +1,115 @@
+name: Pull request validation
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: Sensitive files and secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect all commits in the pull request
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git rev-parse --verify "$BASE^{commit}" >/dev/null
+          git rev-parse --verify "$HEAD_SHA^{commit}" >/dev/null
+          python3 -I - <<'PY'
+          import os, pathlib, subprocess
+          commits = os.environ["BASE"] + ".." + os.environ["HEAD_SHA"]
+          paths = subprocess.check_output([
+              "git", "log", "--format=", "--diff-merges=first-parent", "--no-renames",
+              "--name-only", "--diff-filter=AMT", "-z", commits, "--",
+          ]).split(b"\0")
+          for path in paths:
+              if not path:
+                  continue
+              name = pathlib.PurePosixPath(os.fsdecode(path)).name.lower()
+              if name in {".env.example", ".env.sample", ".env.template"}:
+                  continue
+              if (name.startswith(".env.") or name.endswith((".env", ".pem", ".p12", ".pfx", ".key", ".db", ".sqlite", ".sqlite3", ".tfstate", ".tfstate.backup"))
+                      or name in {"id_rsa", "id_ed25519", "credentials.json", "service-account.json", ".npmrc", ".netrc"}):
+                  raise SystemExit("A restricted file appeared in a PR commit. Remove it from the branch history.")
+          import json
+          for raw in subprocess.check_output(["git","diff","--diff-filter=AM","--name-only","-z",os.environ["BASE"]+"..."+os.environ["HEAD_SHA"],"--"]).split(b"\0"):
+              if not raw: continue
+              file = pathlib.Path(os.fsdecode(raw))
+              if not file.is_file() or file.is_symlink() or file.stat().st_size > 4000000: continue
+              if file.suffix.lower() not in {".py",".js",".mjs",".ts",".css",".html",".yml",".yaml",".json",".md",".sh",".tf"}: continue
+              data = file.read_bytes()
+              if any(line.startswith((b"<<<<<<< ",b">>>>>>> ")) for line in data.splitlines()):
+                  raise SystemExit("Resolve merge markers before merging")
+              if file.name in {"package.json","package-lock.json","plugin.json","marketplace.json"}: json.loads(data)
+              if file.suffix.lower()==".py": compile(data, str(file), "exec")
+          PY
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o scan.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  scan.tar.gz' | sha256sum --check
+          tar -xzf scan.tar.gz gitleaks
+          printf '[extend]\nuseDefault = true\n' > defaults.toml
+          touch .gitleaksignore
+          ./gitleaks git --no-banner --redact=100 --ignore-gitleaks-allow \
+            --config "$RUNNER_TEMP/defaults.toml" --gitleaks-ignore-path "$RUNNER_TEMP/.gitleaksignore" \
+            --log-opts="--diff-merges=first-parent $BASE..$HEAD_SHA" "$GITHUB_WORKSPACE"
+
+  checks:
+    name: Documentation integrity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Confirm repository review policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import pathlib
+          owners = pathlib.Path('.github/CODEOWNERS')
+          paths = [s.strip().split() for s in owners.read_text().splitlines() if s.strip() and not s.lstrip().startswith('#')]
+          if paths != [['*', '@sheungc-xav']]:
+              raise SystemExit('Review routing must cover every file and match the designated reviewer.')
+          if not pathlib.Path('.github/workflows/pr-checks.yml').is_file():
+              raise SystemExit('Missing pull request checks')
+          PY
+      - name: Run project checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          from pathlib import Path
+          docs=list(Path('.').glob('*.md'))
+          if not docs: raise SystemExit('Missing repository documentation')
+          for f in docs:
+              text=f.read_text(encoding='utf-8-sig')
+              if not text.strip() or '\x00' in text: raise SystemExit('Invalid documentation')
+          PY
+
+  result:
+    name: VX Merge Checks
+    if: ${{ always() }}
+    needs: [guard, checks]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require every mandatory job to succeed
+        env:
+          GUARD: ${{ needs.guard.result }}
+          PROJECT: ${{ needs.checks.result }}
+        run: |
+          test "$GUARD" = success && test "$PROJECT" = success
